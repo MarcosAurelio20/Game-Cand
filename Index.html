@@ -1,0 +1,465 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Match-3 Prototype (Candy Crush-like)</title>
+  <style>
+    :root {
+      --bg: #0f172a; /* slate-900 */
+      --panel: #111827; /* gray-900 */
+      --accent: #38bdf8; /* sky-400 */
+      --text: #e5e7eb; /* gray-200 */
+      --muted: #9ca3af; /* gray-400 */
+    }
+    html, body {
+      height: 100%;
+      margin: 0;
+      background: radial-gradient(1200px 800px at 20% 10%, #1f2937 0%, var(--bg) 40%);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji";
+    }
+    .wrap {
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      grid-template-rows: auto auto 1fr;
+      gap: 16px;
+      height: 100%;
+      align-items: start;
+      padding: 20px;
+    }
+    header { grid-column: 1 / -1; text-align: center; }
+    header h1 { margin: 8px 0 4px; font-weight: 800; letter-spacing: .2px; }
+    header p { margin: 0; color: var(--muted); }
+
+    .panel {
+      grid-column: 2;
+      background: linear-gradient(180deg, #0b1020 0%, #0b102080 100%);
+      border: 1px solid #1f2937;
+      border-radius: 16px;
+      box-shadow: 0 10px 40px rgba(0,0,0,.45), inset 0 0 40px rgba(56,189,248,.06);
+      padding: 16px;
+    }
+
+    .hud { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+    .stat { background:#0b1222; border:1px solid #1f2937; padding:8px 12px; border-radius:10px; }
+    .buttons { display:flex; gap:8px; }
+    button {
+      appearance: none; border: 0; cursor: pointer; padding: 10px 14px; border-radius: 12px;
+      background: linear-gradient(180deg, #0ea5e9 0%, #0284c7 100%);
+      color: white; font-weight: 700; letter-spacing: .25px; box-shadow: 0 6px 20px rgba(14,165,233,.35);
+    }
+    button.secondary{ background: #1f2937; color: var(--text); box-shadow: none; border:1px solid #374151; }
+    canvas { display:block; width: min(90vw, 512px); height: min(90vw, 512px); image-rendering: pixelated; touch-action: none; }
+
+    .tip { color: var(--muted); font-size: 12px; margin-top: 8px; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Match‑3 Prototype</h1>
+      <p>Troque peças adjacentes para fazer combinações de 3+ da mesma cor.</p>
+    </header>
+
+    <div class="panel">
+      <div class="hud">
+        <div class="stat">Pontuação: <strong id="score">0</strong></div>
+        <div class="buttons">
+          <button id="btnReset">Reiniciar</button>
+          <button id="btnHint" class="secondary">Dica</button>
+        </div>
+      </div>
+      <canvas id="game" width="512" height="512" aria-label="Tabuleiro Match-3"></canvas>
+      <div class="tip">Clique/Toque em duas peças <em>adjacentes</em> para tentar a troca. Se não formar combinação, a jogada desfaz.</div>
+    </div>
+  </div>
+
+  <script>
+  (function(){
+    // --- CONFIG --- //
+    const GRID = 8;               // 8x8
+    const TILE = 64;              // 64px (512 canvas total)
+    const COLORS = [
+      '#84cc16', // rose-500
+      '#f59e0b', // amber-500
+      '#10b981', // emerald-500
+      '#3b82f6', // blue-500
+      '#a855f7', // purple-500
+      '#ef4444', // red-500
+    ];
+    const SWAP_TIME = 180;        // ms (animação de troca)
+    const CLEAR_TIME = 120;       // ms
+    const DRAG_THRESHOLD = TILE * 0.22; // distância mínima para acionar a troca via arrasto
+
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    const scoreEl = document.getElementById('score');
+    const btnReset = document.getElementById('btnReset');
+    const btnHint = document.getElementById('btnHint');
+
+    // --- STATE --- //
+    let grid = createGridNoMatches();
+    let score = 0;
+    let selected = null; // {r,c}
+    let animating = false;
+
+    // arrasto
+    let dragging = null; // {startX,startY,startCell:{r,c}, dx,dy, swapped:boolean}
+
+    // --- INIT --- //
+    draw();
+
+    btnReset.addEventListener('click', () => {
+      if(animating) return;
+      score = 0; updateScore();
+      grid = createGridNoMatches();
+      selected = null; dragging = null; draw();
+    });
+
+    btnHint.addEventListener('click', () => {
+      if(animating) return;
+      const move = findAnyValidMove(grid);
+      flashHint(move);
+    });
+
+    canvas.addEventListener('pointerdown', onPointerDown, {passive:false});
+    canvas.addEventListener('pointermove', onPointerMove, {passive:false});
+    window.addEventListener('pointerup', onPointerUp, {passive:false});
+
+    function canvasToCell(ev){
+      const rect = canvas.getBoundingClientRect();
+      const x = (ev.clientX - rect.left) * (canvas.width / rect.width);
+      const y = (ev.clientY - rect.top) * (canvas.height / rect.height);
+      const c = Math.floor(x / TILE);
+      const r = Math.floor(y / TILE);
+      return {x,y,r,c};
+    }
+
+    function onPointerDown(ev){
+      if(animating) return;
+      const {x,y,r,c} = canvasToCell(ev);
+      if(r<0||c<0||r>=GRID||c>=GRID) return;
+      selected = {r,c};
+      dragging = { startX:x, startY:y, startCell:{r,c}, dx:0, dy:0, swapped:false };
+      draw();
+      highlightCell(r,c);
+      ev.preventDefault();
+    }
+
+    function onPointerMove(ev){
+      if(animating || !dragging) return;
+      const {x,y} = canvasToCell(ev);
+      dragging.dx = x - dragging.startX;
+      dragging.dy = y - dragging.startY;
+
+      // desenha com deslocamento da peça selecionada
+      draw(dragging);
+
+      if(dragging.swapped) return; // já trocou nesta interação
+
+      const {r,c} = dragging.startCell;
+      let dir = null;
+      if(Math.abs(dragging.dx) > Math.abs(dragging.dy)){
+        if(dragging.dx > DRAG_THRESHOLD && c+1<GRID) dir = {dr:0, dc:1};
+        else if(dragging.dx < -DRAG_THRESHOLD && c-1>=0) dir = {dr:0, dc:-1};
+      } else {
+        if(dragging.dy > DRAG_THRESHOLD && r+1<GRID) dir = {dr:1, dc:0};
+        else if(dragging.dy < -DRAG_THRESHOLD && r-1>=0) dir = {dr:-1, dc:0};
+      }
+      if(dir){
+        const r2 = r+dir.dr, c2 = c+dir.dc;
+        dragging.swapped = true;
+        performSwapAnimated(r,c,r2,c2).then(()=>{
+          // após a troca (e possíveis cascatas), encerra arrasto atual
+          dragging = null;
+        });
+      }
+      ev.preventDefault();
+    }
+
+    function onPointerUp(){
+      if(dragging && !dragging.swapped){
+        // sem troca: apenas redesenha normal
+        draw();
+      }
+      dragging = null;
+    }
+
+    function isAdjacent(r1,c1,r2,c2){
+      const dr = Math.abs(r1-r2), dc = Math.abs(c1-c2);
+      return (dr+dc)===1;
+    }
+
+    function createGridNoMatches(){
+      const g = Array.from({length: GRID}, () => Array(GRID).fill(0));
+      for(let r=0;r<GRID;r++){
+        for(let c=0;c<GRID;c++){
+          let color;
+          do {
+            color = Math.floor(Math.random()*COLORS.length);
+            g[r][c] = color;
+          } while (makesImmediateMatch(g,r,c));
+        }
+      }
+      return g;
+    }
+
+    function makesImmediateMatch(g,r,c){
+      const v = g[r][c];
+      if(c>=2 && g[r][c-1]===v && g[r][c-2]===v) return true;
+      if(r>=2 && g[r-1][c]===v && g[r-2][c]===v) return true;
+      return false;
+    }
+
+    function draw(drag){
+      ctx.clearRect(0,0,canvas.width,canvas.height);
+      ctx.fillStyle = '#0b1020';
+      ctx.fillRect(0,0,canvas.width,canvas.height);
+
+      // se arrastando, aplicamos offsets à peça selecionada e (se cruzar) à vizinha alvo
+      let offsets = {};
+      if(drag && drag.startCell){
+        const {r,c} = drag.startCell;
+        offsets[`${r},${c}`] = {ox: clamp(drag.dx, -TILE, TILE), oy: clamp(drag.dy, -TILE, TILE)};
+      }
+
+      for(let r=0;r<GRID;r++){
+        for(let c=0;c<GRID;c++){
+          const key = `${r},${c}`;
+          const off = offsets[key] || {ox:0, oy:0};
+          drawCell(r,c, off.ox, off.oy);
+        }
+      }
+
+      ctx.strokeStyle = 'rgba(255,255,255,.05)';
+      for(let i=1;i<GRID;i++){
+        ctx.beginPath(); ctx.moveTo(0,i*TILE); ctx.lineTo(canvas.width,i*TILE); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(i*TILE,0); ctx.lineTo(i*TILE,canvas.height); ctx.stroke();
+      }
+    }
+
+    function drawCell(r,c, ox=0, oy=0){
+      const x=c*TILE + ox, y=r*TILE + oy;
+      ctx.fillStyle = '#0f172a';
+      roundRect(ctx,x+4,y+4,TILE-8,TILE-8,10,true,false);
+      const v = grid[r][c];
+      if(v!=null){
+        const color = COLORS[v];
+        const grad = ctx.createLinearGradient(x,y,x+TILE,y+TILE);
+        grad.addColorStop(0, lighten(color, .25));
+        grad.addColorStop(1, color);
+        ctx.fillStyle = grad;
+        roundRect(ctx,x+8,y+8,TILE-16,TILE-16,14,true,false);
+        ctx.globalAlpha=.25; ctx.fillStyle = '#fff';
+        roundRect(ctx,x+12,y+12,TILE-28,(TILE-28)/2,12,true,false); ctx.globalAlpha=1;
+      }
+    }
+
+    function highlightCell(r,c){
+      const x=c*TILE, y=r*TILE;
+      ctx.lineWidth = 4; ctx.strokeStyle = '#38bdf8';
+      roundRect(ctx,x+6,y+6,TILE-12,TILE-12,14,false,true);
+    }
+
+    function roundRect(ctx, x, y, w, h, r, fill, stroke){
+      ctx.beginPath();
+      ctx.moveTo(x+r, y);
+      ctx.arcTo(x+w, y, x+w, y+h, r);
+      ctx.arcTo(x+w, y+h, x, y+h, r);
+      ctx.arcTo(x, y+h, x, y, r);
+      ctx.arcTo(x, y, x+w, y, r);
+      ctx.closePath();
+      if(fill) ctx.fill();
+      if(stroke) ctx.stroke();
+    }
+
+    function lighten(hex, amt){
+      const c = parseInt(hex.slice(1),16);
+      let r=(c>>16)&255, g=(c>>8)&255, b=c&255;
+      r=Math.min(255, Math.round(r + (255-r)*amt));
+      g=Math.min(255, Math.round(g + (255-g)*amt));
+      b=Math.min(255, Math.round(b + (255-b)*amt));
+      return `#${(r<<16|g<<8|b).toString(16).padStart(6,'0')}`;
+    }
+
+    async function performSwapAnimated(r1,c1,r2,c2){
+      if(animating) return; animating=true;
+      // anima deslocando visualmente as duas peças
+      await tween(SWAP_TIME, t=>{
+        // t: 0..1
+        ctx.clearRect(0,0,canvas.width,canvas.height);
+        ctx.fillStyle = '#0b1020';
+        ctx.fillRect(0,0,canvas.width,canvas.height);
+        for(let r=0;r<GRID;r++){
+          for(let c=0;c<GRID;c++){
+            let ox=0, oy=0;
+            if(r===r1 && c===c1){ ox=(c2-c1)*TILE*t; oy=(r2-r1)*TILE*t; }
+            else if(r===r2 && c===c2){ ox=(c1-c2)*TILE*t; oy=(r1-r2)*TILE*t; }
+            drawCell(r,c,ox,oy);
+          }
+        }
+        // grid lines
+        ctx.strokeStyle = 'rgba(255,255,255,.05)';
+        for(let i=1;i<GRID;i++){
+          ctx.beginPath(); ctx.moveTo(0,i*TILE); ctx.lineTo(canvas.width,i*TILE); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(i*TILE,0); ctx.lineTo(i*TILE,canvas.height); ctx.stroke();
+        }
+      });
+
+      swap(grid,r1,c1,r2,c2);
+      draw();
+      const matches = findMatches(grid);
+      if(matches.size===0){
+        // sem combinação — anima retorno
+        await tween(SWAP_TIME, t=>{
+          ctx.clearRect(0,0,canvas.width,canvas.height);
+          ctx.fillStyle = '#0b1020';
+          ctx.fillRect(0,0,canvas.width,canvas.height);
+          for(let r=0;r<GRID;r++){
+            for(let c=0;c<GRID;c++){
+              let ox=0, oy=0;
+              if(r===r1 && c===c1){ ox=(c2-c1)*TILE*(1-t); oy=(r2-r1)*TILE*(1-t); }
+              else if(r===r2 && c===c2){ ox=(c1-c2)*TILE*(1-t); oy=(r1-r2)*TILE*(1-t); }
+              drawCell(r,c,ox,oy);
+            }
+          }
+          ctx.strokeStyle = 'rgba(255,255,255,.05)';
+          for(let i=1;i<GRID;i++){
+            ctx.beginPath(); ctx.moveTo(0,i*TILE); ctx.lineTo(canvas.width,i*TILE); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(i*TILE,0); ctx.lineTo(i*TILE,canvas.height); ctx.stroke();
+          }
+        });
+        // desfaz a troca
+        swap(grid,r1,c1,r2,c2);
+        draw();
+        animating=false; return;
+      }
+
+      // resolve cascatas (sem animação de queda — foco é arrasto suave)
+      let chain = 0; let totalCleared = 0;
+      while(true){
+        chain++;
+        const cleared = matches.size; totalCleared += cleared;
+        await flashClear(matches);
+        for(const key of matches){
+          const [r,c] = key.split(',').map(Number);
+          grid[r][c] = null;
+        }
+        collapseAndRefill(grid);
+        draw();
+        await sleep(CLEAR_TIME);
+        const next = findMatches(grid);
+        if(next.size===0) break;
+        matches.clear(); next.forEach(k=>matches.add(k));
+      }
+      score += totalCleared * 10 * chain; updateScore();
+      animating=false;
+    }
+
+    function swap(g,r1,c1,r2,c2){ const t = g[r1][c1]; g[r1][c1]=g[r2][c2]; g[r2][c2]=t; }
+
+    function findMatches(g){
+      const set = new Set();
+      for(let r=0;r<GRID;r++){
+        let run=1;
+        for(let c=1;c<=GRID;c++){
+          const curr = c<GRID ? g[r][c] : null;
+          const prev = g[r][c-1];
+          if(curr!=null && prev!=null && curr===prev){ run++; }
+          else {
+            if(prev!=null && run>=3){ for(let k=0;k<run;k++) set.add(`${r},${c-1-k}`); }
+            run=1;
+          }
+        }
+      }
+      for(let c=0;c<GRID;c++){
+        let run=1;
+        for(let r=1;r<=GRID;r++){
+          const curr = r<GRID ? g[r][c] : null;
+          const prev = g[r-1][c];
+          if(curr!=null && prev!=null && curr===prev){ run++; }
+          else {
+            if(prev!=null && run>=3){ for(let k=0;k<run;k++) set.add(`${r-1-k},${c}`); }
+            run=1;
+          }
+        }
+      }
+      return set;
+    }
+
+    function collapseAndRefill(g){
+      for(let c=0;c<GRID;c++){
+        let write = GRID-1;
+        for(let r=GRID-1;r>=0;r--){
+          if(g[r][c]!=null){ g[write][c]=g[r][c]; if(write!==r) g[r][c]=null; write--; }
+        }
+        for(let r=write;r>=0;r--){ g[r][c] = Math.floor(Math.random()*COLORS.length); }
+      }
+    }
+
+    function updateScore(){ scoreEl.textContent = score.toLocaleString('pt-BR'); }
+
+    function sleep(ms){ return new Promise(res=>setTimeout(res,ms)); }
+
+    async function tween(duration, step){
+      return new Promise(resolve=>{
+        const start = performance.now();
+        function frame(now){
+          const t = Math.min(1, (now - start)/duration);
+          step(easeInOutCubic(t));
+          if(t < 1) requestAnimationFrame(frame); else resolve();
+        }
+        requestAnimationFrame(frame);
+      });
+    }
+
+    function easeInOutCubic(t){ return t<0.5 ? 4*t*t*t : 1 - Math.pow(-2*t+2,3)/2; }
+
+    async function flashClear(set){
+      for(let i=0;i<2;i++){
+        draw();
+        ctx.globalAlpha=.35; ctx.fillStyle='#fff';
+        for(const key of set){ const [r,c]=key.split(',').map(Number); ctx.fillRect(c*TILE+8, r*TILE+8, TILE-16, TILE-16); }
+        ctx.globalAlpha=1; await sleep(80); draw(); await sleep(60);
+      }
+    }
+
+    function findAnyValidMove(g){
+      for(let r=0;r<GRID;r++){
+        for(let c=0;c<GRID;c++){
+          if(c+1<GRID){ swap(g,r,c,r,c+1); if(findMatches(g).size>0){ swap(g,r,c,r,c+1); return {a:{r,c}, b:{r,c:c+1}}; } swap(g,r,c,r,c+1); }
+          if(r+1<GRID){ swap(g,r,c,r+1,c); if(findMatches(g).size>0){ swap(g,r,c,r+1,c); return {a:{r,c}, b:{r:r+1,c}}; } swap(g,r,c,r+1,c); }
+        }
+      }
+      return null;
+    }
+
+    function flashHint(move){
+      draw();
+      if(!move){
+        ctx.fillStyle = 'rgba(255,255,255,.08)'; ctx.fillRect(0,0,canvas.width,canvas.height);
+        ctx.fillStyle = '#eab308'; ctx.font = 'bold 20px system-ui'; ctx.textAlign='center'; ctx.fillText('Sem jogadas — embaralhando!', canvas.width/2, 26);
+        grid = shuffleUntilMoves(grid); return;
+      }
+      const {a,b} = move; const pulse = 3; ctx.lineWidth = 5; ctx.strokeStyle = '#22d3ee';
+      for(let i=0;i<pulse;i++){ highlightCell(a.r,a.c); highlightCell(b.r,b.c); }
+    }
+
+    function shuffleUntilMoves(g){
+      let tries=0;
+      do {
+        tries++;
+        const flat = g.flat();
+        for(let i=flat.length-1;i>0;i--){ const j = Math.floor(Math.random()*(i+1)); [flat[i],flat[j]]=[flat[j],flat[i]]; }
+        for(let i=0;i<GRID*GRID;i++){ const r=Math.floor(i/GRID), c=i%GRID; g[r][c]=flat[i]; }
+      } while(findAnyValidMove(g)==null && tries<50);
+      draw();
+      return g;
+    }
+
+    function clamp(v,min,max){ return Math.max(min, Math.min(max,v)); }
+  })();
+  </script>
+</body>
+</html>
